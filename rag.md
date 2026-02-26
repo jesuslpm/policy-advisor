@@ -1,227 +1,170 @@
-# PolicyAdvisor – Revisión y explicación de `rag.py`
+# PolicyAdvisor - Explicacion tecnica de `rag.py`
 
-Este documento explica el diseño y funcionamiento del módulo `rag.py` (LangChain + RAG), y señala mejoras recomendadas para que la demo sea estable, trazable y "anti‑alucinación".
-
----
-
-# 1. Objetivo del módulo
-
-El módulo `rag.py` implementa el núcleo de PolicyAdvisor:
-
-- Carga políticas desde `data/*.md`
-- Divide los documentos en chunks (por headings Markdown)
-- Indexa esos chunks en un vector store local (Chroma en `.chroma/`)
-- Responde preguntas usando recuperación semántica (RAG)
-- Devuelve:
-  - `answer`: texto del LLM (incluye línea “Fuentes: …”)
-  - `sources`: lista de IDs de secciones recuperadas
-  - `snippets`: fragmentos cortos de contexto recuperado
+Este documento describe como funciona `rag.py` en el estado actual del proyecto.
+El objetivo es que puedas explicarlo rapido en la demo y que el comportamiento sea trazable.
 
 ---
 
-# 2. Estructura del archivo y funciones
+## 1) Objetivo del modulo
 
-## 2.1 Constantes y estado global
+`rag.py` implementa el flujo RAG del MVP:
+
+- lee politicas desde `data/*.md`
+- divide en chunks por headings Markdown
+- extrae IDs de seccion (ej. `[GAS-2.3]`)
+- indexa en Chroma local (`.chroma/`)
+- recupera contexto semantico para una pregunta
+- consulta al LLM con un prompt anti-alucinacion
+- devuelve `answer`, `sources` y `snippets`
+
+---
+
+## 2) Constantes y estado global
 
 - `DATA_DIR = Path("data")`
 - `CHROMA_DIR = Path(".chroma")`
 - `COLLECTION_NAME = "policy_docs"`
-- `_VECTORSTORE`: cache global del vector store para no reconstruirlo en cada llamada.
+- `NO_SECTION_ID = "__NO_SECTION_ID__"`
+- `_VECTORSTORE: Chroma | None = None`
 
-Esto permite que Streamlit o un proceso largo reutilicen el índice en memoria.
-
----
-
-## 2.2 `_extract_section_ids(text: str) -> list[str]`
-
-Busca IDs como `[GAS-2.3]`, `[VAC-1.2]`, `[COM-3.1]` con regex.
-
-Características:
-
-- Requiere exactamente 3 letras mayúsculas (GAS/VAC/COM).
-- Captura formatos como `COM-2` y `COM-2.1`.
-- Deduplica preservando orden.
-
-Esto es clave para poder citar secciones de forma trazable.
+`_VECTORSTORE` actua como cache en memoria para no reconstruir el indice en cada consulta.
 
 ---
 
-## 2.3 `_split_markdown_by_heading(content: str)`
+## 3) Carga y preparacion de documentos
 
-Divide el Markdown en chunks cuando encuentra una línea que empieza por `#`.
+### `_extract_section_ids(text: str) -> list[str]`
 
-Ventajas:
+Usa regex `\[([A-Z]{3}-\d+(?:\.\d+)?)\]` para extraer IDs como:
 
-- Mantiene coherencia semántica por sección.
-- Produce chunks razonablemente pequeños para RAG.
+- `GAS-2.3`
+- `VAC-1.2`
+- `COM-3.1`
 
-Posible mejora:
+Tambien deduplica preservando orden.
 
-- Ajustar tamaño máximo de chunk si en el futuro crecen los documentos.
+### `_split_markdown_by_heading(content: str) -> list[str]`
+
+Divide un Markdown cada vez que aparece una linea que empieza por `#`.
+Esto mantiene chunks por seccion logica.
+
+### `_load_documents() -> list[Document]`
+
+Para cada `data/*.md`:
+
+1. lee el archivo completo
+2. lo divide por headings
+3. crea `Document` por chunk con metadatos:
+   - `documento`: nombre del archivo
+   - `chunk`: indice del chunk
+   - `section_ids`: IDs encontradas o `__NO_SECTION_ID__` si no hay
 
 ---
 
-## 2.4 `_load_documents()`
+## 4) Indexado en Chroma
+
+### `build_index() -> Chroma`
+
+Comportamiento:
+
+1. si `_VECTORSTORE` ya existe, lo reutiliza
+2. crea embeddings con `text-embedding-3-small`
+3. calcula cuantos chunks deberian existir (`expected_count`)
+4. si `.chroma/` existe, intenta reutilizar el indice solo si el conteo coincide
+5. si no coincide, borra `.chroma/` y reindexa
+6. persiste el nuevo indice en `.chroma/`
+
+Nota: la validacion actual es por conteo de chunks, no por hash de contenido.
+
+---
+
+## 5) Consulta RAG
+
+### `_collect_sources(retrieved_docs)`
+
+Recorre documentos recuperados y arma una lista unica de IDs de seccion, excluyendo `__NO_SECTION_ID__`.
+
+### `_build_context(retrieved_docs)`
+
+Genera bloques de contexto con este formato:
+
+```text
+[politica_gastos.md | GAS-2.1, GAS-2.3]
+<contenido del chunk>
+```
+
+### `ask(question: str) -> dict[str, Any]`
 
 Flujo:
 
-1. Lee todos los `.md` en `data/`.
-2. Divide cada documento por headings.
-3. Para cada chunk crea un `Document` con:
-   - `page_content`
-   - `metadata`:
-     - `documento`: nombre del archivo
-     - `chunk`: índice
-     - `section_ids`: IDs encontrados en ese chunk
-
-Esto permite recuperar contexto + fuente de manera limpia.
-
----
-
-## 2.5 `build_index()`
-
-Construye o reutiliza el índice vectorial:
-
-1. Si `_VECTORSTORE` ya existe → reutiliza.
-2. Si `.chroma/` ya existe → intenta cargar colección.
-3. Si no existe índice → carga documentos y crea uno nuevo.
-
-Ventaja:
-
-- Muy rápido tras el primer indexado.
-
-Limitación:
-
-- No detecta cambios en los `.md` automáticamente.
-
----
-
-## 2.6 `ask(question: str)`
-
-Flujo completo:
-
-1. Recupera `k=4` chunks relevantes.
-
-2. Extrae IDs de sección (`sources`).
-
-3. Construye contexto textual con:
-
-   ```
-   [politica_gastos.md | GAS-2.1, GAS-2.3]
-   <texto del chunk>
-   ```
-
-4. Llama al LLM con instrucciones:
-   - Responder solo con el contexto.
-   - No inventar información.
-   - Si no hay evidencia suficiente, responder exactamente:
-     "No encuentro esa informacion en las politicas disponibles."
-   - Añadir línea "Fuentes: ..." al final.
-
-5. Devuelve:
+1. obtiene retriever con `k=4`
+2. recupera chunks relevantes
+3. calcula:
+   - `sources` (IDs)
+   - `snippets` (hasta 3 fragmentos cortos)
+   - `context` (texto para el prompt)
+4. llama `ChatOpenAI(model="gpt-5.2", temperature=0)`
+5. aplica prompt con reglas:
+   - responder solo con contexto recuperado
+   - si no hay evidencia: `"No encuentro esa informacion en las politicas disponibles."`
+   - cerrar con linea `Fuentes: ...`
+6. devuelve:
    - `answer`
    - `sources`
    - `snippets`
 
 ---
 
-# 3. Qué está bien
+## 6) Contrato de salida para UI
 
-- Diseño minimalista y claro.
-- IDs de sección preservados correctamente.
-- Vector store persistente.
-- Temperatura 0 para reducir creatividad.
-- Separación razonable entre indexado y consulta.
-
-Es un MVP correcto y funcional.
-
----
-
-# 4. Mejoras recomendadas para una demo sólida
-
-## 4.1 Fuentes determinísticas (muy importante)
-
-Actualmente el LLM genera la línea "Fuentes:".
-
-Riesgo:
-
-- Puede inventar IDs.
-- Puede formatear distinto.
-
-Recomendación:
-
-- Generar la línea "Fuentes:" desde Python usando la lista `sources`.
-- No delegar esa parte crítica al modelo.
-
-Esto elimina riesgo de alucinación en la parte más visible.
-
----
-
-## 4.2 Heurística objetiva de "sin evidencia"
-
-El modelo decide si hay evidencia suficiente.
-
-Mejora recomendada:
-
-- Si `sources` está vacío → responder directamente con mensaje estándar.
-- Opcional: usar umbral de score de similitud.
-
-Esto refuerza la regla anti‑alucinación.
-
----
-
-## 4.3 Reindexación controlada
-
-Problema:
-
-- Si cambias `data/*.md`, el índice no se reconstruye.
-
-Soluciones simples:
-
-- Documentar que se debe borrar `.chroma/` si cambian políticas.
-- Añadir flag `force_reindex`.
-
----
-
-## 4.4 Parametrización de modelos
-
-Recomendado:
-
-- Especificar modelo de embeddings explícitamente.
-- Permitir configurar modelo LLM vía variable de entorno.
-
-Ejemplo:
+`app.py` consume este contrato:
 
 ```python
-OpenAIEmbeddings(model="text-embedding-3-small")
+{
+  "answer": str,
+  "sources": list[str],
+  "snippets": list[str],
+}
 ```
 
----
-
-# 5. Checklist previo a la demo
-
-Antes del miércoles:
-
-1. Probar:
-   - Gasto 120€ sin recibo
-   - Gasto 40€ sin recibo
-   - Vacaciones 2 días
-   - Vacaciones 7 días
-
-2. Verificar que las fuentes coinciden con las secciones correctas.
-3. Confirmar que responde "No encuentro..." si preguntas algo fuera de las políticas.
-4. Confirmar que el índice no se reconstruye en cada pregunta.
+- `answer` se muestra como respuesta principal
+- `sources` se renderiza como lista de IDs
+- `snippets` muestra evidencia recuperada para trazabilidad
 
 ---
 
-# 6. Conclusión
+## 7) Fortalezas del MVP
 
-El código es un MVP correcto para PolicyAdvisor.
+- simple y explicable en pocos minutos
+- separacion clara entre indexado y consulta
+- citas por IDs de seccion
+- politica anti-alucinacion en prompt
+- persistencia local del vector store
 
-Con tres ajustes pequeños:
+---
 
-- Fuentes determinísticas
-- Regla objetiva de falta de evidencia
-- Control de reindexación
+## 8) Riesgos actuales (importante para demo)
 
-La demo pasa de "funciona" a "robusta y profesional".
+1. `Fuentes:` en `answer` la genera el LLM, por lo que podria no coincidir siempre con `sources`.
+2. la deteccion de cambios del indice es solo por cantidad de chunks.
+3. no hay umbral de relevancia; con preguntas ambiguas puede recuperar contexto debil.
+
+---
+
+## 9) Mejoras simples recomendadas
+
+1. generar `Fuentes:` desde Python usando `sources` (determinista)
+2. aplicar regla objetiva cuando `sources` quede vacio
+3. permitir `force_reindex` o usar hash de archivos de `data/`
+4. parametrizar modelo LLM por variable de entorno
+
+Estas mejoras mantienen el MVP simple y aumentan robustez.
+
+---
+
+## 10) Guion corto para presentacion
+
+1. "Tomamos politicas Markdown con IDs como `[GAS-2.3]`."
+2. "Indexamos por secciones en Chroma y recuperamos los 4 chunks mas relevantes."
+3. "El modelo responde solo con ese contexto y mostramos fuentes y fragmentos."
+4. "Si no hay evidencia suficiente, responde que no encuentra la informacion."
