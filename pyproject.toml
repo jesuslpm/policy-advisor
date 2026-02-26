@@ -1,0 +1,12 @@
+[project]
+name = "PolicyAdvisor"
+version = "0.1.0"
+description = "Asistente IA para politicas empresariales"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "langchain>=1.2.10",
+    "langchain-chroma>=1.0.0",
+    "langchain-openai>=1.0.3",
+    "streamlit>=1.46.0",
+]
