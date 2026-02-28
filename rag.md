@@ -1,7 +1,6 @@
 # PolicyAdvisor - Explicacion tecnica de `rag.py`
 
 Este documento describe como funciona `rag.py` en el estado actual del proyecto.
-El objetivo es que puedas explicarlo rapido en la demo y que el comportamiento sea trazable.
 
 ---
 

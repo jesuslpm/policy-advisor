@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+"""Modulo RAG de PolicyAdvisor.
+
+Implementa carga de politicas Markdown, indexado en Chroma y consulta con LLM
+usando contexto recuperado y trazabilidad por IDs de seccion.
+"""
+
 import re
 import shutil
 from pathlib import Path
@@ -7,6 +13,7 @@ from typing import Any
 
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
+from langchain_core.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
 DATA_DIR = Path("data")
@@ -18,6 +25,10 @@ _VECTORSTORE: Chroma | None = None
 
 
 def _extract_section_ids(text: str) -> list[str]:
+    """Extrae IDs de seccion con formato `ABC-1` o `ABC-1.2` desde un texto.
+
+    Devuelve una lista sin duplicados y preservando el orden de aparicion.
+    """
     ids = re.findall(r"\[([A-Z]{3}-\d+(?:\.\d+)?)\]", text)
     deduped: list[str] = []
     for section_id in ids:
@@ -27,6 +38,7 @@ def _extract_section_ids(text: str) -> list[str]:
 
 
 def _split_markdown_by_heading(content: str) -> list[str]:
+    """Divide contenido Markdown en chunks usando headings (`#`) como frontera."""
     chunks: list[str] = []
     current_lines: list[str] = []
     for line in content.splitlines():
@@ -41,6 +53,13 @@ def _split_markdown_by_heading(content: str) -> list[str]:
 
 
 def _load_documents() -> list[Document]:
+    """Carga `data/*.md`, genera chunks y crea documentos LangChain con metadatos.
+
+    Metadatos por chunk:
+    - `documento`: nombre del archivo origen
+    - `chunk`: indice de chunk dentro del documento
+    - `section_ids`: IDs extraidos o `NO_SECTION_ID` si no hay
+    """
     docs: list[Document] = []
     for path in sorted(DATA_DIR.glob("*.md")):
         content = path.read_text(encoding="utf-8")
@@ -63,6 +82,11 @@ def _load_documents() -> list[Document]:
 
 
 def build_index() -> Chroma:
+    """Construye o reutiliza el indice vectorial persistido en `.chroma/`.
+
+    Si existe un indice con la misma cantidad esperada de chunks, lo reutiliza;
+    en caso contrario, elimina el indice local y lo reconstruye.
+    """
     global _VECTORSTORE
     if _VECTORSTORE is not None:
         return _VECTORSTORE
@@ -94,6 +118,7 @@ def build_index() -> Chroma:
 
 
 def _collect_sources(retrieved_docs: list[Document]) -> list[str]:
+    """Obtiene IDs de seccion unicos a partir de los documentos recuperados."""
     ids: list[str] = []
     for doc in retrieved_docs:
         for section_id in doc.metadata.get("section_ids", []):
@@ -105,6 +130,7 @@ def _collect_sources(retrieved_docs: list[Document]) -> list[str]:
 
 
 def _build_context(retrieved_docs: list[Document]) -> str:
+    """Construye el bloque de contexto enviado al LLM con fuente por chunk."""
     blocks: list[str] = []
     for doc in retrieved_docs:
         source = doc.metadata.get("documento", "desconocido")
@@ -115,6 +141,13 @@ def _build_context(retrieved_docs: list[Document]) -> str:
 
 
 def ask(question: str) -> dict[str, Any]:
+    """Responde una pregunta usando RAG y devuelve respuesta con trazabilidad.
+
+    Retorna un diccionario con:
+    - `answer`: respuesta generada por el LLM
+    - `sources`: IDs de seccion recuperados
+    - `snippets`: fragmentos cortos del contexto recuperado
+    """
     vectorstore = build_index()
     retriever = vectorstore.as_retriever(search_kwargs={"k": 4})
     retrieved_docs = retriever.invoke(question)
@@ -124,22 +157,31 @@ def ask(question: str) -> dict[str, Any]:
     context = _build_context(retrieved_docs)
 
     llm = ChatOpenAI(model="gpt-5.2", temperature=0)
-    prompt = f"""Eres un asistente de politicas internas llamado Policy Advisor.
+    prompt_template = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                """Eres un asistente de politicas internas llamado Policy Advisor.
 Responde solo usando el contexto recuperado.
 Si no hay evidencia suficiente, responde exactamente:
 "No encuentro esa informacion en las politicas disponibles."
 Al final incluye una linea con formato:
 Fuentes: [ID1], [ID2]
 Si no hay fuentes, usa:
-Fuentes: sin evidencia
-
-Pregunta:
+Fuentes: sin evidencia""",
+            ),
+            (
+                "human",
+                """Pregunta:
 {question}
 
 Contexto:
-{context}
-"""
-    llm_response = llm.invoke(prompt).content
+{context}""",
+            ),
+        ]
+    )
+    prompt_messages = prompt_template.format_messages(question=question, context=context)
+    llm_response = llm.invoke(prompt_messages).content
 
     if not isinstance(llm_response, str):
         llm_response = str(llm_response)
